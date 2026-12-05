@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "RepliClade"
+dynamic = ["version"]
+description = "Evolutionary simulator of gene families"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Haki Dehari" }]
+dependencies = [
+    "biopython>=1.80",
+    "numpy>=1.22",
+    "scipy>=1.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/hakidehari/RepliClade"
+
+[project.scripts]
+repliclade = "repliclade.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "repliclade.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["repliclade*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

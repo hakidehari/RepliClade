@@ -1,219 +1,128 @@
+"""
+Phylogenetic tree reconstruction from aligned sequences.
+
+All functions take ``records`` = [(name, aligned_sequence), ...] and return a
+``Bio.Phylo`` tree whose leaves carry those names.  Nothing reads or writes the
+file system (maximum likelihood runs PhyML in a temporary directory).
+
+Methods
+-------
+nj          neighbour joining (Saitou & Nei 1987); unrooted, no clock assumed
+upgma       UPGMA (Sokal & Michener 1958); rooted, assumes a molecular clock
+parsimony   maximum parsimony: Fitch (1971) scoring with a nearest-neighbour-
+            interchange search (Biopython)
+ml          maximum likelihood with PhyML (Guindon et al. 2010)
+
+Distance-based methods can use raw mismatch proportions ("identity") or distances
+corrected for multiple substitutions at a site: Jukes-Cantor (1969) or Kimura's
+two-parameter model (1980).  Uncorrected distances underestimate long branches
+because a site that changed twice looks like it changed once.
+
+References
+----------
+Fitch, W. M. (1971). Toward defining the course of evolution: minimum change for
+    a specific tree topology. Systematic Zoology 20:406-416.
+Guindon, S. et al. (2010). Systematic Biology 59:307-321.
+Jukes, T. H. & Cantor, C. R. (1969). Evolution of protein molecules. In Mammalian
+    Protein Metabolism, pp. 21-132. Academic Press.
+Kimura, M. (1980). Journal of Molecular Evolution 16:111-120.
+Saitou, N. & Nei, M. (1987). The neighbor-joining method: a new method for
+    reconstructing phylogenetic trees. Molecular Biology and Evolution 4:406-425.
+Sokal, R. R. & Michener, C. D. (1958). A statistical method for evaluating
+    systematic relationships. University of Kansas Science Bulletin 38:1409-1438.
+"""
+import numpy as np
 from Bio.Phylo.TreeConstruction import (
-    DistanceCalculator,
+    DistanceMatrix,
     DistanceTreeConstructor,
-    ParsimonyScorer,
     NNITreeSearcher,
+    ParsimonyScorer,
     ParsimonyTreeConstructor,
 )
-from repliclade.settings.settings import ReplicladeSettings
-from Bio.Phylo.Applications import PhymlCommandline
-from Bio import AlignIO, Phylo
-from repliclade.util.file_util import FileStream
-import numpy as np
-import os
+
+from repliclade.util.evolve import _LUT
+from repliclade.util.tools import _as_alignment, phyml_tree
+
+TREE_METHODS = ("nj", "upgma", "parsimony", "ml")
+DISTANCES = ("identity", "jc69", "k2p")
+
+# Saturated pairs (formula argument <= 0) get this finite distance so the
+# distance-based algorithms can still run.
+MAX_DISTANCE = 10.0
+
+_PURINES = (0, 2)  # A, G  (codes in ACGT order)
 
 
-def print_tree(root):
-
-    if root == None:
-        return
-
-    # Standard level order traversal code
-    # using queue
-    q = []  # Create a queue
-    q.append(root)  # Enqueue root
-    while len(q) != 0:
-
-        n = len(q)
-
-        # If this node has children
-        while n > 0:
-
-            # Dequeue an item from queue and print it
-            p = q[0]
-            q.pop(0)
-            print(p.num, end=" ")
-
-            # Enqueue all children of the dequeued item
-            for i in range(len(p.get_children())):
-
-                q.append(p.get_children()[i])
-            n -= 1
-
-        print()
+def _codes(records):
+    lengths = {len(seq) for _, seq in records}
+    if len(lengths) != 1:
+        raise ValueError("sequences must be aligned (equal length)")
+    return np.array(
+        [_LUT[np.frombuffer(seq.upper().encode("latin-1"), np.uint8)] for _, seq in records]
+    )
 
 
-class TreeNode(object):
-    def __init__(self, seq, root=False, num=None):
-        self.__sequence = seq
-        self.__children = []
-        self.__root = root
-        self.num = num
+def pairwise_distance(a, b, method="identity"):
+    """
+    Distance between two aligned sequences given as base-code arrays (0-3 =
+    ACGT, larger = gap/ambiguous).  Columns where either has no A/C/G/T are
+    ignored ("pairwise deletion").
+    """
+    ok = (a < 4) & (b < 4)
+    n = int(ok.sum())
+    if n == 0:
+        return MAX_DISTANCE
+    x, y = a[ok], b[ok]
+    diff = x != y
+    p = diff.mean()
+    if method == "identity":
+        return float(p)
+    if method == "jc69":
+        arg = 1.0 - 4.0 * p / 3.0
+        return float(-0.75 * np.log(arg)) if arg > 0 else MAX_DISTANCE
+    if method == "k2p":
+        x_pur, y_pur = np.isin(x, _PURINES), np.isin(y, _PURINES)
+        transitions = (diff & (x_pur == y_pur)).mean()
+        transversions = (diff & (x_pur != y_pur)).mean()
+        a1 = 1.0 - 2.0 * transitions - transversions
+        a2 = 1.0 - 2.0 * transversions
+        if a1 <= 0 or a2 <= 0:
+            return MAX_DISTANCE
+        return float(-0.5 * np.log(a1) - 0.25 * np.log(a2))
+    raise ValueError(f"unknown distance {method!r}; choose from {DISTANCES}")
 
-    def get_sequence(self):
-        return self.__sequence
 
-    def get_children(self):
-        return self.__children
-
-    def add_child(self, node):
-        self.__children.append(node)
-
-    def set_sequence(self, seq):
-        self.__sequence = seq
-
-    def is_root(self):
-        return self.__root
-
-    def print_contents(self):
-        print("Sequence {0}\n{1}".format(self.num, self.__sequence))
+def distance_matrix(records, method="identity"):
+    """Biopython DistanceMatrix of pairwise distances between ``records``."""
+    codes = _codes(records)
+    n = len(records)
+    lower = [
+        [pairwise_distance(codes[i], codes[j], method) for j in range(i)] + [0.0]
+        for i in range(n)
+    ]
+    return DistanceMatrix([name for name, _ in records], lower)
 
 
-class Phylogenize(object):
-    def __init__(self, seq=None):
-        self.__sequences = seq
+def build_tree(records, method="nj", distance="identity", ml_model="hasegawa", gamma=True):
+    """
+    Builds a tree from aligned ``records`` with ``method`` (see module docs).
 
-    def calculate_distance_jc(self):
-        """
-        Calculates pairwise distances for the Jukes Cantor Model
-        """
-        dist_matrix = [[0] * len(self.__sequences) for seq in self.__sequences] 
-        for i in range(len(self.__sequences)): 
-            for j in range(len(self.__sequences)): 
-                if i == j:
-                    pass
-                else:
-                    differences = 0
-                    seq1 = self.__sequences[i]
-                    seq2 = self.__sequences[j]
-                    for k in range(len(seq1)):
-                        if seq1[k] != seq2[k]:
-                            differences += 1
-                    p = float(differences / len(seq1))
-                    k = -0.75 * np.log(1 - 1.25 * p)
-                    dist_matrix[i][j] = k
+    distance: 'identity', 'jc69' or 'k2p' for nj/upgma.
+    ml_model, gamma: substitution model and rate variation for method 'ml'.
+    """
+    if method not in TREE_METHODS:
+        raise ValueError(f"unknown method {method!r}; choose from {TREE_METHODS}")
+    if len(records) < 3:
+        raise ValueError("need at least three sequences to build a tree")
+    names = [name for name, _ in records]
+    if len(set(names)) != len(names):
+        raise ValueError("sequence names must be unique")
 
-        return dist_matrix
-
-    def calculate_distance_k2p(self):
-        """
-        Calculates pairwise distances for the Kimura 2P Model
-        """
-        transversions = {
-            "A": ["C", "T"],
-            "G": ["C", "T"],
-            "C": ["A", "G"],
-            "T": ["A", "G"],
-            "-": [],
-        }
-
-        transitions = {"A": ["G"], "G": ["A"], "C": ["T"], "T": ["C"], "-": []}
-
-        dist_matrix = [[0] * len(self.__sequences) for seq in self.__sequences]
-        for i in range(len(self.__sequences)):
-            for j in range(len(self.__sequences)):
-                if i == j:
-                    pass
-                else:
-                    seq1 = self.__sequences[i]
-                    seq2 = self.__sequences[j]
-                    q = 0
-                    p = 0
-                    for k in range(len(seq1)):
-                        char1 = seq1[k]
-                        char2 = seq2[k]
-                        if (
-                            char2 in transversions[char1]
-                            or char1 in transversions[char2]
-                        ):
-                            q += 1
-                        if char2 in transitions[char1] or char1 in transitions[char2]:
-                            p += 1
-                    tp = float(p / len(seq1))
-                    tv = float(q / len(seq1))
-                    k = -0.5 * np.log(1 - 2 * tp - tv) - 0.25 * np.log(1 - 2 * tv)
-                    dist_matrix[i][j] = k
-
-        return dist_matrix
-
-    @staticmethod
-    def biopython_calc_distances_upgma_nj():
-        file_tool = FileStream()
-        # read most recent alignment file
-        alignment_file = file_tool.most_recent_file()
-        aln = AlignIO.read(alignment_file, "clustal")
-        # calculator
-        calculator = DistanceCalculator("identity")
-        # calculate distance matrix
-        dm = calculator.get_distance(aln)
-
-        return calculator, dm
-
-    @staticmethod
-    def build_tree_upgma_nj(calculator, dm, method):
-        # neighbor joining = 'nj', UPGMA = 'upgma'
-
+    if method in ("nj", "upgma"):
         constructor = DistanceTreeConstructor()
-        if method == "nj":
-            tree = constructor.nj(dm)
-        else:
-            tree = constructor.upgma(dm)
-
-        print(tree)
-
-        # Phylo.draw(tree)
-        return tree
-
-    @staticmethod
-    def prompt_tree_builder():
-        choices = ["upgma", "parsimony", "nj", "ml"]
-        print("How would you like to build the phylogenetic tree of the simulation?")
-        method = input(
-            "You can select nj=neighbor joining, upgma=UPGMA, parsimony=Maximum Parsimony, ml=Maximum Likelihood: "
-        )
-        while method not in choices:
-            method = input(
-                "Invalid choice, please choose one of the options above (nj, upgma, parsimony, or ml): "
-            )
-        return method
-
-    @staticmethod
-    def build_tree_parsimony():
-        file_tool = FileStream()
-        # read from most recent alignment file
-        alignment_file = file_tool.most_recent_file()
-        aln = AlignIO.read(alignment_file, "clustal")
-        # instantiate parsimony scorer and NNI Tree Searcher
-
-        scorer = ParsimonyScorer()
-        searcher = NNITreeSearcher(scorer)
-        constructor = ParsimonyTreeConstructor(searcher)
-        # build parsimony tree
-        pars_tree = constructor.build_tree(aln)
-        print(pars_tree)
-
-        # Phylo.draw(pars_tree)
-        return pars_tree
-
-    @staticmethod
-    def maximum_likelihood():
-        print(os.getcwd())
-
-        if os.name == "nt":
-            phyml_ex_path = ReplicladeSettings.EXECUTABLES_PATH + "PhyML-3.1_win32.exe"
-        else:
-            phyml_ex_path = (
-                ReplicladeSettings.EXECUTABLES_PATH + "PhyML-3.1_macOS-MountainLion"
-            )
-
-        file_tool = FileStream()
-        alignment_file = file_tool.most_recent_file()
-        converted_file = ReplicladeSettings.ALIGNMENTS_PATH + "converted_phyl.phy"
-        aln = AlignIO.convert(
-            alignment_file, "clustal", converted_file, "phylip-relaxed"
-        )
-
-        phyml = PhymlCommandline(cmd=phyml_ex_path, input=converted_file)()
-        dnd_file = converted_file + "_phyml_tree.txt"
-        tree = Phylo.read(dnd_file, "newick")
-        return tree
+        dm = distance_matrix(records, distance)
+        return constructor.nj(dm) if method == "nj" else constructor.upgma(dm)
+    if method == "parsimony":
+        searcher = NNITreeSearcher(ParsimonyScorer())
+        return ParsimonyTreeConstructor(searcher).build_tree(_as_alignment(records))
+    return phyml_tree(records, model=ml_model, gamma=gamma)

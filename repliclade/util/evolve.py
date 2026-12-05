@@ -1,576 +1,436 @@
-import random
+"""
+Nucleotide substitution models.
+
+All four supported models (JC69, K80, F81, HKY85) are special cases of one
+continuous-time Markov chain over {A, C, G, T}:
+
+    Q[i, j] = pi[j] * (kappa if i<->j is a transition else 1)      (i != j)
+
+normalised so that the expected number of substitutions per site per unit of
+time is exactly ``mu``.  One unit of time is one generation.
+
+                    pi          kappa
+    JukesCantor     uniform     1
+    Kimura (K80)    uniform     user / DEFAULT_KAPPA
+    Felsenstein     from seq    1
+    HKY85           from seq    user / DEFAULT_KAPPA
+
+The transition matrix over an interval ``dt`` is P(dt) = exp(Q * dt).  It is
+computed once per distinct ``dt`` from an eigendecomposition and cached.  A
+model object holds no per-lineage state (no clock), so a single instance can
+safely be shared by any number of lineages.
+
+Why this formulation
+--------------------
+* Using P(dt) = exp(Q dt) instead of repeatedly applying a one-generation
+  matrix is exact for any dt (Chapman-Kolmogorov), so a lineage can be advanced
+  across thousands of generations in one step.
+* Q is reversible with respect to ``pi``, so D^1/2 Q D^-1/2 is symmetric and the
+  stable symmetric eigensolver can be used instead of a general matrix
+  exponential (Moler & Van Loan 2003; Yang 2006, ch. 1.5).
+* Real genes do not evolve at one rate at every site.  ``RateVariation`` adds
+  the standard "+Gamma" and "+I" extensions (Yang 1994; Gu, Fu & Li 1995).
+
+References
+----------
+Jukes, T. H. & Cantor, C. R. (1969). Evolution of protein molecules. In
+    Mammalian Protein Metabolism (H. N. Munro, ed.), pp. 21-132. Academic Press.
+Kimura, M. (1980). A simple method for estimating evolutionary rates of base
+    substitutions through comparative studies of nucleotide sequences.
+    Journal of Molecular Evolution 16:111-120.
+Felsenstein, J. (1981). Evolutionary trees from DNA sequences: a maximum
+    likelihood approach. Journal of Molecular Evolution 17:368-376.
+Hasegawa, M., Kishino, H. & Yano, T. (1985). Dating of the human-ape splitting
+    by a molecular clock of mitochondrial DNA. Journal of Molecular Evolution
+    22:160-174.
+Yang, Z. (1994). Maximum likelihood phylogenetic estimation from DNA sequences
+    with variable rates over sites: approximate methods. Journal of Molecular
+    Evolution 39:306-314.
+Gu, X., Fu, Y.-X. & Li, W.-H. (1995). Maximum likelihood estimation of the
+    heterogeneity of substitution rate among nucleotide sites. Molecular Biology
+    and Evolution 12:546-557.
+Moler, C. & Van Loan, C. (2003). Nineteen dubious ways to compute the
+    exponential of a matrix, twenty-five years later. SIAM Review 45:3-49.
+Yang, Z. (2006). Computational Molecular Evolution. Oxford University Press.
+"""
+from abc import ABC, abstractmethod
+
 import numpy as np
-import math
-from abc import ABC
+
+BASES = "ACGT"
+# Rate of a transition relative to each individual transversion.
+DEFAULT_KAPPA = 3.0
+
+_TRANSITION = {("A", "G"), ("G", "A"), ("C", "T"), ("T", "C")}
+_LUT = np.full(256, 255, dtype=np.uint8)
+for _i, _b in enumerate(BASES):
+    _LUT[ord(_b)] = _i
+_DECODE = np.frombuffer(BASES.encode(), dtype=np.uint8)
 
 
-def get_nuc_count(seq):
-    count_dict = {"A": 0, "G": 0, "T": 0, "C": 0}
-    for key in count_dict:
-        count_dict[key] = seq.count(key)
-    return count_dict
+def discrete_gamma_rates(alpha, ncat=4):
+    """
+    Relative rates of the ``ncat`` equal-probability categories of a gamma
+    distribution with shape ``alpha`` and mean 1, using the category *mean* method
+    of Yang (1994, eq. 10).  Small alpha means strong rate heterogeneity; as alpha
+    grows all rates approach 1.
+    """
+    from scipy.special import gammainc
+    from scipy.stats import gamma
+
+    if alpha <= 0:
+        raise ValueError("alpha must be positive")
+    if ncat < 1:
+        raise ValueError("ncat must be at least 1")
+    if ncat == 1:
+        return np.ones(1)
+    bounds = gamma.ppf(np.arange(1, ncat) / ncat, a=alpha, scale=1.0 / alpha)
+    cdf = np.concatenate(([0.0], gammainc(alpha + 1.0, alpha * bounds), [1.0]))
+    rates = ncat * np.diff(cdf)
+    return rates / rates.mean()
+
+
+class RateVariation:
+    """
+    Among-site rate variation: a proportion ``pinvar`` of sites never changes
+    (the "+I" model) and the others have rates drawn from a discrete gamma with
+    shape ``alpha`` ("+Gamma").  Rates are scaled so the mean over all sites is 1,
+    so ``mu`` keeps meaning "expected substitutions per site per generation".
+
+    Typical values: alpha around 0.2-1 for protein-coding genes (Yang 1996,
+    Trends in Ecology & Evolution 11:367-372 reviews published estimates).
+    """
+
+    def __init__(self, alpha=None, pinvar=0.0, ncat=4):
+        if alpha is not None and alpha <= 0:
+            raise ValueError("alpha must be positive")
+        if not 0.0 <= pinvar < 1.0:
+            raise ValueError("pinvar must be in [0, 1)")
+        self.alpha, self.pinvar, self.ncat = alpha, float(pinvar), int(ncat)
+
+    def category_rates(self):
+        """Distinct relative rates: 0 for the invariant class, then the gamma
+        categories (each rescaled by 1 / (1 - pinvar))."""
+        if self.alpha is None:
+            var = np.ones(1)
+        else:
+            var = discrete_gamma_rates(self.alpha, self.ncat)
+        var = var / (1.0 - self.pinvar)
+        return (np.concatenate(([0.0], var)) if self.pinvar > 0 else var)
+
+    def category_probabilities(self):
+        k = 1 if self.alpha is None else self.ncat
+        var = np.full(k, (1.0 - self.pinvar) / k)
+        return np.concatenate(([self.pinvar], var)) if self.pinvar > 0 else var
+
+    def draw(self, n_sites, rng=None):
+        """Draws a relative rate for each of ``n_sites`` sites."""
+        rng = as_rng(rng)
+        rates = self.category_rates()
+        return rates[rng.choice(rates.size, size=n_sites, p=self.category_probabilities())]
+
+
+def as_rng(rng=None):
+    """Accepts a numpy Generator, an integer seed, or None (fresh entropy)."""
+    if isinstance(rng, np.random.Generator):
+        return rng
+    return np.random.default_rng(rng)
+
+
+def base_frequencies(seq):
+    """
+    Empirical A, C, G, T frequencies of ``seq``.  Gaps and ambiguity codes are
+    ignored.  Falls back to uniform for an empty sequence, and adds one pseudo
+    count to every base if any base is absent (a zero frequency would make the
+    chain reducible).
+    """
+    counts = np.array([seq.count(b) for b in BASES], dtype=float)
+    if counts.sum() == 0:
+        return np.full(4, 0.25)
+    if (counts == 0).any():
+        counts += 1.0
+    return counts / counts.sum()
 
 
 class EvolModel(ABC):
-    """Abstract Class for Evolutionary Model implementation"""
+    """Abstract base class for sequence evolution models."""
 
-    def calculate_matrix(*args, **kwargs):
-        pass
-
-    def evolve(*args, **kwargs):
-        pass
+    @abstractmethod
+    def evolve(self, seq, dt=1.0):
+        """Returns ``seq`` after ``dt`` generations of substitutions."""
 
 
-class JukesCantor(EvolModel):
-    def __init__(self, mu):
-        """
-        2D probability matrix for nucleotide substitutions
-        in the Jukes and Cantor model, all of the probabilities from one nucleotide to the other
-        are .25
-        """
-        self.alpha = mu
-        self.t = 0
+class SubstitutionModel(EvolModel):
+    """General time-reversible-family model described in the module docstring."""
 
-        self.calculate_matrix(self.alpha, self.t)
-
-        self.seq_list = ["A", "T", "C", "G"]
-
-    def calculate_matrix(self, alpha, t):
-        """
-        Markov model which defines the probability substitution matrix
-        in the current generation
-        """
-        same_nuc = 0.25 + 0.75 * (math.e ** (-4 * alpha * t))
-        diff_nuc = 0.25 - 0.25 * (math.e ** (-4 * alpha * t))
-        self.prb_matrix = {
-            #     A    T    C    G
-            "A": [same_nuc, diff_nuc, diff_nuc, diff_nuc],
-            "T": [diff_nuc, same_nuc, diff_nuc, diff_nuc],
-            "C": [diff_nuc, diff_nuc, same_nuc, diff_nuc],
-            "G": [diff_nuc, diff_nuc, diff_nuc, same_nuc],
-        }
-
-    def evolve(self, seq):
-        """
-        Takes an input sequence and uses the Jukes and Cantor model
-        to evolve the sequence
-        """
-
-        nuc_pos = {"A": 0, "T": 1, "C": 2, "G": 3}
-
-        ret_seq = ""
-        for i in range(len(seq)):
-            cur = seq[i]
-            if cur == "-":
-                ret_seq += cur
-                continue
-            first_roll = random.random()
-            if first_roll <= self.prb_matrix[cur][nuc_pos[cur]]:
-                ret_seq += cur
-            else:
-                for j in range(len(self.prb_matrix[cur])):
-                    if self.prb_matrix[cur][j] != 0:
-                        roll = random.random()
-                        if (
-                            roll <= self.prb_matrix[cur][j]
-                            and self.prb_matrix[cur][j]
-                            != self.prb_matrix[cur][nuc_pos[cur]]
-                        ):
-                            cur = self.seq_list[j]
-                            break
-                ret_seq += cur
-        self.t += 1
-        self.calculate_matrix(self.alpha, self.t)
-        return ret_seq
-
-    def insert_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        pos = random.randint(0, len(seq) - 1)
-        indel = "".join([random.choice(self.seq_list) for _ in range(indel_len)])
-        return seq[:pos] + indel + seq[pos:]
-
-    def delete_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        region = random.randint(0, len(seq) - indel_len + 1)
-        return seq[:region] + seq[region + indel_len :]
-
-    def execute_indel(self, seq):
-        self.t += 1
-        self.calculate_matrix(self.alpha, self.t)
-        roll = random.random()
-        if roll <= 0.5:
-            return self.delete_indel(seq)
-        else:
-            return self.insert_indel(seq)
-
-
-###########################################################################################
-
-
-class Kimura(EvolModel):
-    def __init__(self, mu):
-        """
-        2D probability matrix for nucleotide substitutions
-        in the Jukes and Cantor model, all of the probabilities from one nucleotide to the other
-        are .25
-        """
-        self.alpha = mu
-        self.t = 0
-        self.beta = self.alpha / 3
-
-        self.calculate_matrix(self.alpha, self.beta, self.t)
-
-        self.seq_list = ["A", "T", "C", "G"]
-
-    def calculate_matrix(self, alpha, beta, t):
-        """
-        Markov model which defines the probability substitution matrix
-        in the given unit of time
-        """
-        transition = (
-            0.25
-            + 0.25 * (math.e ** (-4 * beta * t))
-            - 0.5 * (math.e ** (-2 * (alpha + beta) * t))
+    def __init__(self, mu, freqs=None, kappa=1.0, rng=None, site_rates=None):
+        if mu < 0:
+            raise ValueError("mu must be non-negative")
+        if kappa <= 0:
+            raise ValueError("kappa must be positive")
+        self.mu = float(mu)
+        self.kappa = float(kappa)
+        self.freqs = (
+            np.full(4, 0.25) if freqs is None else np.asarray(freqs, dtype=float)
         )
-        transversion = 0.25 - 0.25 * (math.e ** (-4 * beta * t))
-        same_nuc = 1 - transition - 2 * transversion
-        self.prb_matrix = {
-            #     A    T    C    G
-            "A": [same_nuc, transversion, transversion, transition],
-            "T": [transversion, same_nuc, transition, transversion],
-            "C": [transversion, transition, same_nuc, transversion],
-            "G": [transition, transversion, transversion, same_nuc],
-        }
+        if self.freqs.shape != (4,) or (self.freqs <= 0).any():
+            raise ValueError("freqs must be four strictly positive numbers")
+        self.freqs = self.freqs / self.freqs.sum()
+        self.rng = as_rng(rng)
+        self._cache = {}
+        self._build_eigensystem()
+        self._rate_groups = None
+        if site_rates is not None:
+            self.set_site_rates(site_rates)
 
-    def evolve(self, seq):
+    def set_site_rates(self, site_rates):
         """
-        Takes an input sequence and uses the Kimura model
-        to evolve the sequence
+        Gives every site its own relative rate (see ``RateVariation.draw``).  The
+        i-th rate applies to the i-th character of every sequence this model
+        evolves, so sequences must keep their length (no indels).  Rates of 0
+        make a site invariant.  ``transition_matrix`` still describes a site of
+        relative rate 1.
         """
+        rates = np.asarray(site_rates, dtype=float)
+        if (rates < 0).any():
+            raise ValueError("site rates must be non-negative")
+        self._n_rate_sites = rates.size
+        self._rate_groups = [
+            (float(r), np.flatnonzero(rates == r)) for r in np.unique(rates) if r > 0
+        ]
 
-        nuc_pos = {"A": 0, "T": 1, "C": 2, "G": 3}
+    # ------------------------------------------------------------ the maths
 
-        ret_seq = ""
-        for i in range(len(seq)):
-            cur = seq[i]
-            if cur == "-":
-                ret_seq += cur
-                continue
-            first_roll = random.random()
-            if first_roll <= self.prb_matrix[cur][nuc_pos[cur]]:
-                ret_seq += cur
+    def _build_eigensystem(self):
+        pi = self.freqs
+        q = np.zeros((4, 4))
+        for i, a in enumerate(BASES):
+            for j, b in enumerate(BASES):
+                if i != j:
+                    k = self.kappa if (a, b) in _TRANSITION else 1.0
+                    q[i, j] = pi[j] * k
+        np.fill_diagonal(q, -q.sum(axis=1))
+        q *= self.mu / -(pi * np.diag(q)).sum()  # mu expected subs / site / gen
+        self.rate_matrix = q
+
+        # Q is reversible w.r.t. pi, so D^1/2 Q D^-1/2 is symmetric and can be
+        # decomposed with the (numerically stable) symmetric eigensolver.
+        root = np.sqrt(pi)
+        sym = (root[:, None] * q) / root[None, :]
+        sym = (sym + sym.T) / 2
+        self._eigvals, self._eigvecs = np.linalg.eigh(sym)
+        self._root = root
+
+    def _cached(self, dt):
+        """(P(dt), sampling parameters) for ``dt``, computed once per dt."""
+        key = float(dt)
+        entry = self._cache.get(key)
+        if entry is None:
+            if key == 0.0:
+                p = np.eye(4)
             else:
-                for j in range(len(self.prb_matrix[cur])):
-                    if self.prb_matrix[cur][j] != 0:
-                        roll = random.random()
-                        if (
-                            roll <= self.prb_matrix[cur][j]
-                            and self.prb_matrix[cur][j]
-                            != self.prb_matrix[cur][nuc_pos[cur]]
-                        ):
-                            cur = self.seq_list[j]
-                            break
-                ret_seq += cur
-        self.t += 1
-        self.calculate_matrix(self.alpha, self.beta, self.t)
-        return ret_seq
+                u = self._eigvecs
+                core = (u * np.exp(self._eigvals * key)) @ u.T
+                p = (core / self._root[:, None]) * self._root[None, :]
+                p = np.clip(p, 0.0, None)
+                p /= p.sum(axis=1, keepdims=True)
+
+            leave = 1.0 - np.diag(p)  # probability each base changes
+            pmax = float(leave.max())
+            if pmax > 0:
+                off = p.copy()
+                np.fill_diagonal(off, 0.0)
+                off_cum = np.cumsum(off / off.sum(axis=1, keepdims=True), axis=1)
+                accept = leave / pmax
+            else:
+                off_cum = accept = None
+            entry = (p, pmax, accept, off_cum, np.cumsum(p, axis=1)[:, :3])
+            if len(self._cache) > 256:
+                self._cache.clear()
+            self._cache[key] = entry
+        return entry
+
+    def transition_matrix(self, dt=1.0):
+        """P(dt): row i is the distribution of the base after dt generations."""
+        return self._cached(dt)[0]
+
+    # ----------------------------------------------------------- simulation
+
+    # Below this expected number of changed sites, sampling cost is dominated
+    # by drawing a random number per site, so draw only the changed sites.
+    _SPARSE_EXPECTED_CHANGES = 24
+
+    def _changes_uniform(self, codes, dt):
+        """
+        Samples which sites change over ``dt`` generations.  Returns
+        ``(sites, new_codes)`` for the sites whose base differs afterwards.
+
+        Both branches sample exactly from P(dt) for every A/C/G/T site
+        independently (codes >= 4 are never touched).
+
+        sparse: every site is a candidate with probability pmax = max_b P(b
+            changes); a candidate with base b is kept with probability
+            P(b changes)/pmax (thinning), then given a new base drawn from the
+            off-diagonal of row b.  Cost is O(number of changes), not O(sites).
+        dense:  one uniform draw per site against the cumulative rows of P.
+        """
+        _, pmax, accept, off_cum, cum = self._cached(dt)
+        n = codes.size
+        empty = (np.empty(0, dtype=np.intp), np.empty(0, dtype=np.uint8))
+        if n == 0 or pmax == 0.0:
+            return empty
+
+        if n * pmax < self._SPARSE_EXPECTED_CHANGES:
+            k = int(self.rng.binomial(n, pmax))
+            if k == 0:
+                return empty
+            sites = self.rng.choice(n, size=k, replace=False)
+            base = codes[sites]
+            valid = base < 4
+            sites, base = sites[valid], base[valid]
+            draws = self.rng.random((2, sites.size))
+            keep = draws[0] < accept[base]
+            sites, base = sites[keep], base[keep]
+            new = (draws[1][keep][:, None] >= off_cum[base][:, :3]).sum(axis=1)
+            return sites, new.astype(np.uint8)
+
+        sites = np.flatnonzero(codes < 4)
+        base = codes[sites]
+        draws = self.rng.random(sites.size)
+        new = (draws[:, None] >= cum[base]).sum(axis=1).astype(np.uint8)
+        changed = new != base
+        return sites[changed], new[changed]
+
+    def _changes(self, codes, dt):
+        """Like ``_changes_uniform`` but honouring per-site rates, if any."""
+        if self._rate_groups is None:
+            return self._changes_uniform(codes, dt)
+        if codes.size != self._n_rate_sites:
+            raise ValueError(
+                f"sequence length {codes.size} does not match the "
+                f"{self._n_rate_sites} site rates set on this model"
+            )
+        if not self._rate_groups:  # every site invariant
+            return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.uint8)
+        sites, new = [], []
+        for rate, idx in self._rate_groups:
+            s_g, n_g = self._changes_uniform(codes[idx], dt * rate)
+            sites.append(idx[s_g])
+            new.append(n_g)
+        return np.concatenate(sites), np.concatenate(new)
+
+    def evolve_codes(self, codes, dt=1.0):
+        """
+        Evolves an array of base codes (0-3 = ACGT).  Codes >= 4 (gaps,
+        ambiguity characters, ...) are left untouched.  Returns a new array.
+        """
+        out = codes.copy()
+        sites, new = self._changes(codes, dt)
+        out[sites] = new
+        return out
+
+    def evolve(self, seq, dt=1.0):
+        """
+        Evolves a string for ``dt`` generations.  Characters other than
+        A, C, G, T (e.g. ``-`` or ``N``) pass through unchanged.
+        """
+        raw = np.frombuffer(seq.encode("latin-1"), dtype=np.uint8)
+        sites, new = self._changes(_LUT[raw], dt)
+        if sites.size == 0:
+            return seq
+        result = raw.copy()
+        result[sites] = _DECODE[new]
+        return result.tobytes().decode("latin-1")
+
+    # ---------------------------------------------------------------- indels
+    # Not used by the simulator yet; kept as a single shared implementation.
 
     def insert_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        pos = random.randint(0, len(seq) - 1)
-        indel = "".join([random.choice(self.seq_list) for _ in range(indel_len)])
+        indel_len = 3 * int(self.rng.integers(1, 4))
+        pos = int(self.rng.integers(0, len(seq) + 1))
+        indel = "".join(self.rng.choice(list(BASES), size=indel_len))
         return seq[:pos] + indel + seq[pos:]
 
     def delete_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        region = random.randint(0, len(seq) - indel_len + 1)
-        return seq[:region] + seq[region + indel_len :]
+        indel_len = 3 * int(self.rng.integers(1, 4))
+        if indel_len >= len(seq):
+            return seq
+        start = int(self.rng.integers(0, len(seq) - indel_len + 1))
+        return seq[:start] + seq[start + indel_len :]
 
     def execute_indel(self, seq):
-        self.t += 1
-        self.calculate_matrix(self.alpha, self.beta, self.t)
-        # if roll <= .5:
-        # return self.delete_indel(seq)
-        # else:
+        if self.rng.random() < 0.5:
+            return self.delete_indel(seq)
         return self.insert_indel(seq)
 
 
-###############################################################################
+class JukesCantor(SubstitutionModel):
+    """JC69: equal base frequencies, all substitutions equally likely."""
 
-# TODO
-class Blaisdell(object):
-    def __init__(self):
-        pass
-
-
-###############################################################################
+    def __init__(self, mu, rng=None, site_rates=None):
+        super().__init__(mu, rng=rng, site_rates=site_rates)
 
 
-class Felsenstein(EvolModel):
-    def __init__(self, seq):
-        frequencies = get_nuc_count(seq)
-        self.A = float(frequencies["A"] / len(seq))
-        self.C = float(frequencies["C"] / len(seq))
-        self.G = float(frequencies["G"] / len(seq))
-        self.T = float(frequencies["T"] / len(seq))
-        self.t = 0
-        self.calculate_matrix()
-        self.seq_list = ["A", "T", "C", "G"]
+class Kimura(SubstitutionModel):
+    """K80 (Kimura 2-parameter): equal frequencies, transition/transversion bias."""
 
-    def calculate_matrix(self):
-        """
-        Markov model which defines the probability substitution matrix
-        in the current generation
-        """
-        u = float(1.0) / (
-            float(1.0)
-            - float(self.A**2)
-            - float(self.C**2)
-            - float(self.G**2)
-            - float(self.T**2)
+    def __init__(self, mu, kappa=DEFAULT_KAPPA, rng=None, site_rates=None):
+        super().__init__(mu, kappa=kappa, rng=rng, site_rates=site_rates)
+
+
+class Felsenstein(SubstitutionModel):
+    """F81: base frequencies taken from ``seq``, no transition bias."""
+
+    def __init__(self, seq, mu, rng=None, site_rates=None):
+        super().__init__(
+            mu, freqs=base_frequencies(seq), rng=rng, site_rates=site_rates
         )
 
-        self.prb_matrix = {
-            #     A    T    C    G
-            "A": [
-                math.e ** (-1 * u * self.t)
-                + self.A * (1 - math.e ** (-1 * u * self.t)),
-                self.T * (1 - math.e ** (-1 * u * self.t)),
-                self.C * (1 - math.e ** (-1 * u * self.t)),
-                self.G * (1 - math.e ** (-1 * u * self.t)),
-            ],
-            "T": [
-                self.A * (1 - math.e ** (-1 * u * self.t)),
-                math.e ** (-1 * u * self.t)
-                + self.T * (1 - math.e ** (-1 * u * self.t)),
-                self.C * (1 - math.e ** (-1 * u * self.t)),
-                self.G * (1 - math.e ** (-1 * u * self.t)),
-            ],
-            "C": [
-                self.A * (1 - math.e ** (-1 * u * self.t)),
-                self.T * (1 - math.e ** (-1 * u * self.t)),
-                math.e ** (-1 * u * self.t)
-                + self.C * (1 - math.e ** (-1 * u * self.t)),
-                self.G * (1 - math.e ** (-1 * u * self.t)),
-            ],
-            "G": [
-                self.A * (1 - math.e ** (-1 * u * self.t)),
-                self.T * (1 - math.e ** (-1 * u * self.t)),
-                self.C * (1 - math.e ** (-1 * u * self.t)),
-                math.e ** (-1 * u * self.t)
-                + self.G * (1 - math.e ** (-1 * u * self.t)),
-            ],
-        }
 
-    def evolve(self, seq):
-        """
-        Takes an input sequence and uses the Kimura model
-        to evolve the sequence
-        """
+class HKY85(SubstitutionModel):
+    """HKY85 (Hasegawa-Kishino-Yano): base frequencies from ``seq`` plus kappa."""
 
-        nuc_pos = {"A": 0, "T": 1, "C": 2, "G": 3}
-
-        ret_seq = ""
-        for i in range(len(seq)):
-            cur = seq[i]
-            if cur == "-":
-                ret_seq += cur
-                continue
-            first_roll = random.random()
-            if first_roll <= self.prb_matrix[cur][nuc_pos[cur]]:
-                ret_seq += cur
-            else:
-                for j in range(len(self.prb_matrix[cur])):
-                    if self.prb_matrix[cur][j] != 0:
-                        roll = random.random()
-                        if (
-                            roll <= self.prb_matrix[cur][j]
-                            and self.prb_matrix[cur][j]
-                            != self.prb_matrix[cur][nuc_pos[cur]]
-                        ):
-                            cur = self.seq_list[j]
-                            break
-                ret_seq += cur
-        self.t += 1
-        self.calculate_matrix()
-        return ret_seq
-
-    def insert_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        pos = random.randint(0, len(seq) - 1)
-        indel = "".join([random.choice(self.seq_list) for _ in range(indel_len)])
-        return seq[:pos] + indel + seq[pos:]
-
-    def delete_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        region = random.randint(0, len(seq) - indel_len + 1)
-        return seq[:region] + seq[region + indel_len :]
-
-    def execute_indel(self, seq):
-        self.t += 1
-        self.calculate_matrix()
-        roll = random.random()
-        if roll <= 0.5:
-            return self.delete_indel(seq)
-        else:
-            return self.insert_indel(seq)
-
-
-################################################################################################
-
-# TODO
-class Kimura3P(EvolModel):
-    def __init__(self, mu):
-        """
-        2D probability matrix for nucleotide substitutions
-        in the Jukes and Cantor model, all of the probabilities from one nucleotide to the other
-        are .25
-        """
-        self.alpha = mu
-        self.t = 0
-        self.beta = self.alpha / 3
-
-        self.calculate_matrix(self.alpha, self.beta, self.t)
-
-        self.seq_list = ["A", "T", "C", "G"]
-
-    def calculate_matrix(self, alpha, beta, t):
-        """
-        Markov model which defines the probability substitution matrix
-        in the current generation
-        """
-        transition = (
-            0.25
-            + 0.25 * (math.e ** (-4 * beta * t))
-            - 0.5 * (math.e ** (-2 * (alpha + beta) * t))
+    def __init__(self, seq, mu, kappa=DEFAULT_KAPPA, rng=None, site_rates=None):
+        super().__init__(
+            mu,
+            freqs=base_frequencies(seq),
+            kappa=kappa,
+            rng=rng,
+            site_rates=site_rates,
         )
-        transversion = 0.25 - 0.25 * (math.e ** (-4 * beta * t))
-        same_nuc = 1 - transition - 2 * transversion
-        self.prb_matrix = {
-            #     A    T    C    G
-            "A": [same_nuc, transversion, transversion, transition],
-            "T": [transversion, same_nuc, transition, transversion],
-            "C": [transversion, transition, same_nuc, transversion],
-            "G": [transition, transversion, transversion, same_nuc],
-        }
-
-    def evolve(self, seq):
-        """
-        Takes an input sequence and uses the Kimura model
-        to evolve the sequence
-        """
-
-        nuc_pos = {"A": 0, "T": 1, "C": 2, "G": 3}
-
-        ret_seq = ""
-        for i in range(len(seq)):
-            cur = seq[i]
-            if cur == "-":
-                ret_seq += cur
-                continue
-            first_roll = random.random()
-            if first_roll <= self.prb_matrix[cur][nuc_pos[cur]]:
-                ret_seq += cur
-            else:
-                for j in range(len(self.prb_matrix[cur])):
-                    if self.prb_matrix[cur][j] != 0:
-                        roll = random.random()
-                        if (
-                            roll <= self.prb_matrix[cur][j]
-                            and self.prb_matrix[cur][j]
-                            != self.prb_matrix[cur][nuc_pos[cur]]
-                        ):
-                            cur = self.seq_list[j]
-                            break
-                ret_seq += cur
-        self.t += 1
-        self.calculate_matrix(self.alpha, self.beta, self.t)
-        return ret_seq
-
-    def insert_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        pos = random.randint(0, len(seq) - 1)
-        indel = "".join([random.choice(self.seq_list) for _ in range(indel_len)])
-        return seq[:pos] + indel + seq[pos:]
-
-    def delete_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        region = random.randint(0, len(seq) - indel_len + 1)
-        return seq[:region] + seq[region + indel_len :]
-
-    def execute_indel(self, seq):
-        self.t += 1
-        self.calculate_matrix(self.alpha, self.beta, self.t)
-        roll = random.random()
-        if roll <= 0.5:
-            return self.delete_indel(seq)
-        else:
-            return self.insert_indel(seq)
 
 
-###############################################################
+_ALIASES = {
+    "jukescantor": "jukescantor",
+    "jc": "jukescantor",
+    "jc69": "jukescantor",
+    "kimura": "kimura",
+    "k80": "kimura",
+    "k2p": "kimura",
+    "felsenstein": "felsenstein",
+    "f81": "felsenstein",
+    "hasegawa": "hasegawa",
+    "hky": "hasegawa",
+    "hky85": "hasegawa",
+}
 
 
-class HKY85(EvolModel):
-    def __init__(self, seq):
-        frequencies = get_nuc_count(seq)
-        self.A = float(frequencies["A"] / len(seq))
-        self.C = float(frequencies["C"] / len(seq))
-        self.G = float(frequencies["G"] / len(seq))
-        self.T = float(frequencies["T"] / len(seq))
-        self.t = 0
-        self.calculate_matrix()
-        self.seq_list = ["A", "T", "C", "G"]
-
-    def calculate_matrix(self):
-        """
-        Markov model which defines the probability substitution matrix
-        in the current generation
-        Defines transversion rate as 1/3 of transition rate
-        purines = A,G
-        pyrimidines = T,C
-        """
-        k = 0.333
-        beta = 1.0 / (
-            (2 * (self.A + self.G) * (self.C + self.T))
-            + (2 * k * ((self.A * self.G) + (self.C * self.T)))
-        )
-        Paa = (
-            self.A
-            * (self.A + self.G + (self.C + self.T) * math.e ** (-1 * beta * self.t))
-            + self.G
-            * math.e ** (-1 * (1 + (self.A + self.G) * (k - 1)) * beta * self.t)
-        ) / (self.A + self.G)
-        Pac = self.C * (1.0 - math.e ** (-1 * beta * self.t))
-        Pag = (
-            self.G
-            * (self.A + self.G + (self.C + self.T) * math.e ** (-1 * beta * self.t))
-            - self.G
-            * math.e ** (-1 * (1 + (self.A + self.G) * (k - 1)) * beta * self.t)
-        ) / (self.A + self.G)
-        Pat = self.T * (1.0 - math.e ** (-1 * beta * self.t))
-        Pta = self.A * (1.0 - math.e ** (-1 * beta * self.t))
-        Ptt = (
-            self.T
-            * (self.T + self.C + (self.A + self.G) * math.e ** (-1 * beta * self.t))
-            + self.C
-            * math.e ** (-1 * (1 + (self.T + self.C) * (k - 1)) * beta * self.t)
-        ) / (self.C + self.T)
-        Ptc = (
-            self.C
-            * (self.T + self.C + (self.A + self.G) * math.e ** (-1 * beta * self.t))
-            - self.C
-            * math.e ** (-1 * (1 + (self.T + self.C) * (k - 1)) * beta * self.t)
-        ) / (self.C + self.T)
-        Ptg = self.G * (1.0 - math.e ** (-1 * beta * self.t))
-        Pca = self.A * (1.0 - math.e ** (-1 * beta * self.t))
-        Pct = (
-            self.T
-            * (self.T + self.C + (self.A + self.G) * math.e ** (-1 * beta * self.t))
-            - self.T
-            * math.e ** (-1 * (1 + (self.T + self.C) * (k - 1)) * beta * self.t)
-        ) / (self.C + self.T)
-        Pcc = (
-            self.C
-            * (self.T + self.C + (self.A + self.G) * math.e ** (-1 * beta * self.t))
-            + self.T
-            * math.e ** (-1 * (1 + (self.T + self.C) * (k - 1)) * beta * self.t)
-        ) / (self.C + self.T)
-        Pcg = self.G * (1.0 - math.e ** (-1 * beta * self.t))
-        Pga = (
-            self.A
-            * (self.A + self.G + (self.C + self.T) * math.e ** (-1 * beta * self.t))
-            - self.A
-            * math.e ** (-1 * (1 + (self.A + self.G) * (k - 1)) * beta * self.t)
-        ) / (self.A + self.G)
-        Pgt = self.T * (1.0 - math.e ** (-1 * beta * self.t))
-        Pgc = self.C * (1.0 - math.e ** (-1 * beta * self.t))
-        Pgg = (
-            self.G
-            * (self.A + self.G + (self.C + self.T) * math.e ** (-1 * beta * self.t))
-            + self.A
-            * math.e ** (-1 * (1 + (self.A + self.G) * (k - 1)) * beta * self.t)
-        ) / (self.A + self.G)
-        self.prb_matrix = {
-            #     A    T    C    G
-            "A": [Paa, Pat, Pac, Pag],
-            "T": [Pta, Ptt, Ptc, Ptg],
-            "C": [Pca, Pct, Pcc, Pcg],
-            "G": [Pga, Pgt, Pgc, Pgg],
-        }
-
-    def evolve(self, seq):
-        """
-        Takes an input sequence and uses the Kimura model
-        to evolve the sequence
-        """
-
-        nuc_pos = {"A": 0, "T": 1, "C": 2, "G": 3}
-
-        ret_seq = ""
-        for i in range(len(seq)):
-            cur = seq[i]
-            if cur == "-":
-                ret_seq += cur
-                continue
-            first_roll = random.random()
-            if first_roll <= self.prb_matrix[cur][nuc_pos[cur]]:
-                ret_seq += cur
-            else:
-                for j in range(len(self.prb_matrix[cur])):
-                    if self.prb_matrix[cur][j] != 0:
-                        roll = random.random()
-                        if (
-                            roll <= self.prb_matrix[cur][j]
-                            and self.prb_matrix[cur][j]
-                            != self.prb_matrix[cur][nuc_pos[cur]]
-                        ):
-                            cur = self.seq_list[j]
-                            break
-                ret_seq += cur
-        self.t += 1
-        self.calculate_matrix()
-        return ret_seq
-
-    def insert_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        pos = random.randint(0, len(seq) - 1)
-        indel = "".join([random.choice(self.seq_list) for _ in range(indel_len)])
-        return seq[:pos] + indel + seq[pos:]
-
-    def delete_indel(self, seq):
-        roll = random.randint(1, 3)
-        indel_len = roll * 3
-        region = random.randint(0, len(seq) - indel_len + 1)
-        return seq[:region] + seq[region + indel_len :]
-
-    def execute_indel(self, seq):
-        self.t += 1
-        self.calculate_matrix()
-        # if roll <= .5:
-        # return self.delete_indel(seq)
-        # else:
-        return self.insert_indel(seq)
-
-
-# TODO
-class Tamura92(object):
-    def __init__(self, frequencies):
-        self.t = 0
-        self.K = 0.25
-        self.frequencies = frequencies
-
-    def generate_transition_matrix(self):
-        pass
-
-    def generate_rate_matrix(self):
-        return np.array([[], []])
+def make_model(name, mu, seq=None, kappa=DEFAULT_KAPPA, rng=None, site_rates=None):
+    """
+    Builds a model by name (see EVOL_MODELS).  ``seq`` supplies the base
+    frequencies for the frequency-aware models (felsenstein, hasegawa); with no
+    ``seq`` they use uniform frequencies.  ``site_rates`` optionally gives each
+    site its own relative rate (see ``RateVariation``).
+    """
+    try:
+        key = _ALIASES[name.lower()]
+    except KeyError:
+        raise ValueError(f"Unknown evolutionary model: {name!r}") from None
+    seq = "" if seq is None else seq
+    if key == "jukescantor":
+        return JukesCantor(mu, rng=rng, site_rates=site_rates)
+    if key == "kimura":
+        return Kimura(mu, kappa=kappa, rng=rng, site_rates=site_rates)
+    if key == "felsenstein":
+        return Felsenstein(seq, mu, rng=rng, site_rates=site_rates)
+    return HKY85(seq, mu, kappa=kappa, rng=rng, site_rates=site_rates)

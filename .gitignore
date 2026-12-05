@@ -126,3 +126,10 @@ dmypy.json
 # Pyre type checker
 .pyre/
 
+
+# RepliClade: generated data, local tooling and secrets
+/filesystem/
+/results/
+/config/
+.DS_Store
+*.egg-info/

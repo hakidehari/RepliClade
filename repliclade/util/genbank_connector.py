@@ -1,74 +1,56 @@
+"""
+Access to NCBI: fetching GenBank records and running remote BLAST.
+
+NCBI asks every client to identify itself with an e-mail address, and allows more
+requests per second with an API key.  Both are read from the environment
+(``NCBI_EMAIL``, ``NCBI_API_KEY``) -- never store them in the repository.
+"""
 import os
-from config import config
+
 from Bio import Entrez, SeqIO
 from Bio.Blast import NCBIWWW
-from repliclade.settings.settings import ReplicladeSettings
-import base64
 
 
 class GenBankConnector(object):
-    def __init__(self):
-        """initializes Genbank object to connect to Genbank"""
-        Entrez.api_key = base64.b64decode(config.genbank_auth["api_key"]).decode(
-            "utf-8"
-        )
-        Entrez.email = base64.b64decode(config.genbank_auth["email"]).decode("utf-8")
+    def __init__(self, email=None, api_key=None):
+        email = email or os.environ.get("NCBI_EMAIL")
+        if not email:
+            raise RuntimeError(
+                "NCBI requires an e-mail address for BLAST/Entrez requests.  "
+                "Set the NCBI_EMAIL environment variable (and optionally "
+                "NCBI_API_KEY)."
+            )
+        Entrez.email = email
+        api_key = api_key or os.environ.get("NCBI_API_KEY")
+        if api_key:
+            Entrez.api_key = api_key
 
     @staticmethod
     def fetch_sequences(sequences):
         """
-        Fetches sequences from GenBank given an array of GenBank Id's or singular Id
-
-        input:  array or string
-        returns: array of sequence objects
+        Fetches GenBank records for one accession or a list of accessions.
+        Returns a list of SeqRecords.
         """
-
-        print("Fetching sequence from GenBank...")
-        seq_array = []
-        if isinstance(sequences, list):
-            for seq_id in sequences:
-                handle = Entrez.efetch(
-                    db="nucleotide", id=seq_id, rettype="gb", retmode="text"
-                )
-                record = SeqIO.read(handle, "genbank")
-                seq_array.append(record)
-        else:
+        ids = sequences if isinstance(sequences, list) else [sequences]
+        records = []
+        for seq_id in ids:
             handle = Entrez.efetch(
-                db="nucleotide", id=sequences, rettype="gb", retmode="text"
+                db="nucleotide", id=seq_id, rettype="gb", retmode="text"
             )
-            record = SeqIO.read(handle, "genbank")
-            seq_array.append(record)
-        print("Finished fetching sequences from GenBank.")
-        return seq_array
+            records.append(SeqIO.read(handle, "genbank"))
+        return records
 
     @staticmethod
-    def run_ncbi_blast(gene):
-        print("Executing BLAST on the sequences")
-        fasta_path = (
-            os.getcwd()
-            + os.path.sep
-            + "alignment"
-            + os.path.sep
-            + "fastas"
-            + os.path.sep
-        )
-        record = SeqIO.read(open(fasta_path + "{}.fasta".format(gene)), format="fasta")
-        result_handle = NCBIWWW.qblast("blastn", "nt", record.format("fasta"))
-        if os.name == "nt":
-            save_file_path = os.getcwd() + "\\alignment\\blast\\{}.xml".format(gene)
-        else:
-            save_file_path = os.getcwd() + "/alignment/blast/{}.xml".format(gene)
-        with open(save_file_path, "w") as f:
-            f.write(result_handle.read())
-        result_handle.close()
-
-    @staticmethod
-    def run_ncbi_blast_input_file(filename):
-        print("Executing BLAST on the sequences")
-        fasta_path = ReplicladeSettings.DNA_PATH + filename
-        record = SeqIO.read(open(fasta_path), format="fasta")
-        result_handle = NCBIWWW.qblast("blastn", "nt", record.format("fasta"))
-        save_file_path = ReplicladeSettings.DNA_PATH + "{}.xml".format(filename)
-        with open(save_file_path, "w") as f:
-            f.write(result_handle.read())
-        result_handle.close()
+    def blast_fasta(fasta_path, xml_path, program="blastn", database="nt"):
+        """
+        BLASTs the sequence in ``fasta_path`` against NCBI ``database`` and saves
+        the XML result to ``xml_path`` (Altschul et al. 1990, J Mol Biol 215:403).
+        This is a remote request and can take several minutes.
+        """
+        record = SeqIO.read(fasta_path, format="fasta")
+        handle = NCBIWWW.qblast(program, database, record.format("fasta"))
+        try:
+            with open(xml_path, "w") as out:
+                out.write(handle.read())
+        finally:
+            handle.close()
