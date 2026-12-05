@@ -167,9 +167,11 @@ pytest
 
 The tests cover the models against closed-form results, the simulator's
 invariants and statistics, the estimators, tree scoring, the CLI and the whole
-pipeline. Aligners are exercised with stand-in executables that reject any command
-line the real tool would not accept; PhyML tests need a real `phyml` and are
-skipped without one. See `CLAUDE.md` for the code layout.
+pipeline. `tests/test_real_tools.py` runs the real aligners and PhyML when they are
+installed (and is skipped otherwise); without them, aligners are exercised with
+stand-in executables that reject any command line the real tool would not accept.
+Verified with MUSCLE 3.8.1551, MAFFT 7.490, Clustal Omega 1.2.4 and PhyML 3.0; the
+MUSCLE 5 command line is only covered by a stand-in so far.
 
 The motif-finding algorithms in `repliclade/util/motifs.py` (exhaustive,
 branch-and-bound, CONSENSUS-style beam search, hill climbing, Gibbs sampling) are
