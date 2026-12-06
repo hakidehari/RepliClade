@@ -186,3 +186,8 @@ Every method is cited in the docstrings of the module that implements it.
 `REFERENCES.md` lists them all, says where each is used, and records how each was
 checked (against Crossref/PubMed; one entry, Sokal & Michener 1958, could not be
 confirmed that way).
+
+## License and project plan
+
+MIT License (see `LICENSE`). Plans for where the project is going are in `ROADMAP.md`;
+`docs/LITERATURE.md` records what existing tools cover and where the open questions are.
