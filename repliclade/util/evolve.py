@@ -27,14 +27,20 @@ Why this formulation
   across thousands of generations in one step.
 * Q is reversible with respect to ``pi``, so D^1/2 Q D^-1/2 is symmetric and the
   stable symmetric eigensolver can be used instead of a general matrix
-  exponential (Moler & Van Loan 2003; Yang 2006, ch. 1.5).
+  exponential (Moler & Van Loan 2003; see also the chapter "Models of nucleotide
+  substitution" in Yang 2006).
 * Real genes do not evolve at one rate at every site.  ``RateVariation`` adds
   the standard "+Gamma" and "+I" extensions (Yang 1994; Gu, Fu & Li 1995).
+* Sampling a new base from row ``b`` of P(dt) is an exact draw from the model, not
+  an approximation; the sparse sampler below is an exact speed-up of it (Lewis &
+  Shedler 1979).
 
 References
 ----------
 Jukes, T. H. & Cantor, C. R. (1969). Evolution of protein molecules. In
     Mammalian Protein Metabolism (H. N. Munro, ed.), pp. 21-132. Academic Press.
+Lewis, P. A. W. & Shedler, G. S. (1979). Simulation of nonhomogeneous Poisson
+    processes by thinning. Naval Research Logistics Quarterly 26:403-413.
 Kimura, M. (1980). A simple method for estimating evolutionary rates of base
     substitutions through comparative studies of nucleotide sequences.
     Journal of Molecular Evolution 16:111-120.
@@ -58,7 +64,10 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 BASES = "ACGT"
-# Rate of a transition relative to each individual transversion.
+# Rate of a transition relative to each individual transversion.  This is the
+# default inherited from the original thesis code.  Real estimates of the
+# transition/transversion ratio vary a lot between genes and taxa, so estimate it
+# from your own data (e.g. with PhyML's `-t e`) when it matters.
 DEFAULT_KAPPA = 3.0
 
 _TRANSITION = {("A", "G"), ("G", "A"), ("C", "T"), ("T", "C")}
@@ -72,7 +81,9 @@ def discrete_gamma_rates(alpha, ncat=4):
     """
     Relative rates of the ``ncat`` equal-probability categories of a gamma
     distribution with shape ``alpha`` and mean 1, using the category *mean* method
-    of Yang (1994, eq. 10).  Small alpha means strong rate heterogeneity; as alpha
+    of Yang (1994).  For alpha = 0.5 and 4 categories this gives rates 0.0334,
+    0.2519, 0.8203 and 2.8944, the values tabulated in that paper (checked in
+    tests/test_evolve.py).  Small alpha means strong rate heterogeneity; as alpha
     grows all rates approach 1.
     """
     from scipy.special import gammainc
@@ -270,8 +281,9 @@ class SubstitutionModel(EvolModel):
 
         sparse: every site is a candidate with probability pmax = max_b P(b
             changes); a candidate with base b is kept with probability
-            P(b changes)/pmax (thinning), then given a new base drawn from the
-            off-diagonal of row b.  Cost is O(number of changes), not O(sites).
+            P(b changes)/pmax (thinning; Lewis & Shedler 1979), then given a new
+            base drawn from the off-diagonal of row b.  Cost is O(number of
+            changes), not O(sites).
         dense:  one uniform draw per site against the cumulative rows of P.
         """
         _, pmax, accept, off_cum, cum = self._cached(dt)

@@ -12,16 +12,32 @@ version installed through conda, apt, brew, ... can be used.
 
 Why these programs
 ------------------
-Alignment: MUSCLE (Edgar 2004), MAFFT (Katoh & Standley 2013) and Clustal Omega
-(Sievers et al. 2011) are the usual choices for nucleotide alignment, and the
-best of them agree closely on easy data.  Trees: PhyML (Guindon et al. 2010)
-implements maximum-likelihood estimation under the same substitution models the
-simulator uses (JC69, K80, F81, HKY85) with optional gamma rate variation.
+Alignment: MUSCLE (Edgar 2004; version 5: Edgar 2022), MAFFT (Katoh & Standley
+2013) and Clustal Omega (Sievers et al. 2011) are widely used general-purpose
+multiple sequence aligners.  Any one of them can be used because the pipeline only
+needs an alignment back; on the easy example data in ``examples/`` the three
+aligners agree on about 99.8% of aligned residue pairs (see
+tests/test_real_tools.py).  Trees: PhyML (Guindon & Gascuel 2003; Guindon et al.
+2010) implements maximum-likelihood estimation under the same substitution models
+the simulator uses (JC69, K80, F81, HKY85) with optional gamma rate variation.
+Sequence and tree objects are Biopython's (Cock et al. 2009; Talevich et al. 2012).
+
+Tested against: MUSCLE 3.8.1551 and 5.3, MAFFT 7.490, Clustal Omega 1.2.4 and
+PhyML 3.0 (2012).  Other versions should work if their command lines match the
+ones below; a mismatch surfaces as a ToolError carrying the program's own message.
 
 References
 ----------
+Cock, P. J. A. et al. (2009). Biopython: freely available Python tools for
+    computational molecular biology and bioinformatics. Bioinformatics
+    25:1422-1423.
 Edgar, R. C. (2004). MUSCLE: multiple sequence alignment with high accuracy and
     high throughput. Nucleic Acids Research 32:1792-1797.
+Edgar, R. C. (2022). Muscle5: High-accuracy alignment ensembles enable unbiased
+    assessments of sequence homology and phylogeny. Nature Communications 13:6968.
+Guindon, S. & Gascuel, O. (2003). A simple, fast, and accurate algorithm to
+    estimate large phylogenies by maximum likelihood. Systematic Biology
+    52:696-704.
 Guindon, S. et al. (2010). New algorithms and methods to estimate
     maximum-likelihood phylogenies: assessing the performance of PhyML 3.0.
     Systematic Biology 59:307-321.
@@ -30,6 +46,9 @@ Katoh, K. & Standley, D. M. (2013). MAFFT multiple sequence alignment software
 Sievers, F. et al. (2011). Fast, scalable generation of high-quality protein
     multiple sequence alignments using Clustal Omega. Molecular Systems Biology
     7:539.
+Talevich, E. et al. (2012). Bio.Phylo: a unified toolkit for processing,
+    analyzing and visualizing phylogenetic trees in Biopython. BMC Bioinformatics
+    13:209.
 """
 import os
 import re
@@ -142,6 +161,13 @@ def _run(cmd, cwd=None, timeout=None):
 
 
 def _muscle_major_version(exe):
+    """
+    MUSCLE 3 and MUSCLE 5 have incompatible command lines, so ask which one this
+    is.  ``muscle -version`` prints "MUSCLE v3.8.1551 by Robert C. Edgar" for
+    version 3 and "muscle 5.3.linux64 [d9725ac]" for version 5 (both checked
+    against the real programs).  Unparseable output is assumed to be version 5,
+    the current one.
+    """
     proc = subprocess.run(
         [exe, "-version"], capture_output=True, text=True, stdin=subprocess.DEVNULL
     )
@@ -152,10 +178,14 @@ def _muscle_major_version(exe):
 def _align_command(aligner, exe, src, dst):
     """(command, reads_stdout) for aligning FASTA ``src`` into FASTA ``dst``."""
     if aligner == "muscle":
+        # v5: `muscle -align IN -output OUT`; v3: `muscle -in IN -out OUT -quiet`
+        # (both verified against the real programs, see tests/test_real_tools.py)
         if _muscle_major_version(exe) >= 5:
             return [exe, "-align", src, "-output", dst], False
         return [exe, "-in", src, "-out", dst, "-quiet"], False
     if aligner == "mafft":
+        # --auto picks an alignment strategy suited to the data size; the
+        # alignment is written to stdout
         return [exe, "--auto", "--quiet", src], True
     if aligner == "clustalo":
         return [exe, "-i", src, "-o", dst, "--force", "--outfmt=fa"], False
@@ -249,6 +279,10 @@ def phyml_tree(records, model="hasegawa", gamma=True, ncat=4, timeout=None):
     alias = {f"t{i:05d}": name for i, (name, _) in enumerate(records)}
     alignment = _as_alignment([(key, seq) for key, (_, seq) in zip(alias, records)])
 
+    # -d nt: nucleotides; -m: substitution model; -b 0: no branch supports (only
+    # the topology and branch lengths are compared); -v 0: no invariant-site class;
+    # -c/-a e: ncat gamma rate categories with the shape estimated (Yang 1994),
+    # or -c 1 for a single rate; -t e: estimate the transition/transversion ratio.
     cmd_tail = ["-d", "nt", "-m", phyml_model, "-b", "0", "-v", "0"]
     cmd_tail += ["-c", str(ncat), "-a", "e"] if gamma else ["-c", "1"]
     cmd_tail += ["--quiet", "--no_memory_check"]

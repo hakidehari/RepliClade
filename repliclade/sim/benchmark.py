@@ -9,7 +9,13 @@ scored against the true tree of the surviving genes with the Robinson-Foulds
 distance (see ``repliclade.util.treecompare``).
 
 Replicates are independent: replicate ``i`` uses the i-th child of
-``SeedSequence(seed)``, so a whole benchmark is reproducible from its seed.
+``SeedSequence(seed)`` (numpy.random.SeedSequence.spawn gives statistically
+independent streams), so a whole benchmark is reproducible from its seed.
+
+Comparing tree-building methods on data simulated from a known tree is the
+standard way to evaluate them (e.g. Kuhner & Felsenstein 1994, Molecular Biology
+and Evolution 11:459-468).  Note that a simulation obeying a strict molecular clock
+favours clock-based methods such as UPGMA; interpret rankings accordingly.
 """
 import csv
 import dataclasses

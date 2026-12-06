@@ -31,7 +31,10 @@ class RFResult:
     shared: int  # splits in both trees
     n_true: int  # non-trivial splits of the true tree
     n_inferred: int
-    normalized: float  # distance / (n_true + n_inferred); 0 = identical, 1 = no split shared
+    # distance / (n_true + n_inferred): 0 = identical, 1 = no split shared.  This is
+    # a convention (it keeps the measure in [0, 1] for unresolved trees too), not
+    # part of the Robinson-Foulds definition.
+    normalized: float
     recovered: float  # fraction of true splits found in the inferred tree (1.0 if none)
 
     @property

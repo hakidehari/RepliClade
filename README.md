@@ -170,8 +170,7 @@ invariants and statistics, the estimators, tree scoring, the CLI and the whole
 pipeline. `tests/test_real_tools.py` runs the real aligners and PhyML when they are
 installed (and is skipped otherwise); without them, aligners are exercised with
 stand-in executables that reject any command line the real tool would not accept.
-Verified with MUSCLE 3.8.1551, MAFFT 7.490, Clustal Omega 1.2.4 and PhyML 3.0; the
-MUSCLE 5 command line is only covered by a stand-in so far.
+Verified with MUSCLE 3.8.1551 and 5.3, MAFFT 7.490, Clustal Omega 1.2.4 and PhyML 3.0.
 
 The motif-finding algorithms in `repliclade/util/motifs.py` (exhaustive,
 branch-and-bound, CONSENSUS-style beam search, hill climbing, Gibbs sampling) are
@@ -183,9 +182,7 @@ The state of the code at the time of the thesis is tagged `legacy-thesis`;
 
 ## References
 
-Methods implemented here are cited in the docstrings of the modules that use them
-(`util/evolve.py`, `sim/engine.py`, `sim/ancestor.py`, `util/evol_tree.py`,
-`util/tools.py`, `util/treecompare.py`, `util/motifs.py`), including Jukes & Cantor
-(1969), Kimura (1980), Felsenstein (1981), Hasegawa, Kishino & Yano (1985), Yang
-(1994), Kingman (1982), Watterson (1975), Fay & Wu (2000), Hahn et al. (2005),
-Saitou & Nei (1987), Guindon et al. (2010) and Robinson & Foulds (1981).
+Every method is cited in the docstrings of the module that implements it.
+`REFERENCES.md` lists them all, says where each is used, and records how each was
+checked (against Crossref/PubMed; one entry, Sokal & Michener 1958, could not be
+confirmed that way).

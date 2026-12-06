@@ -187,3 +187,17 @@ def test_missing_phyml_explains(stub_tools):
     stub_tools()
     with pytest.raises(ToolNotFoundError):
         phyml_tree([("a", "ACGT"), ("b", "ACGA"), ("c", "ACCA")])
+
+
+@pytest.mark.parametrize(
+    "banner,major",
+    [
+        ("MUSCLE v3.8.1551 by Robert C. Edgar", 3),  # real `muscle -version` output
+        ("muscle 5.3.linux64 [d9725ac]\nBuilt Nov 10 2024 22:58:59", 5),  # real
+        ("muscle 5.1.osx64", 5),
+        ("something unexpected", 5),  # unparseable: assume the current version
+    ],
+)
+def test_muscle_version_detection_on_real_banners(tmp_path, banner, major):
+    exe = write_stub(tmp_path, "muscle", f"print({banner!r})")
+    assert tools._muscle_major_version(str(exe)) == major

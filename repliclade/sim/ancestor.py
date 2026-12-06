@@ -19,10 +19,13 @@ Watterson, G. A. (1975). On the number of segregating sites in genetical models
     without recombination. Theoretical Population Biology 7:256-276.
 Fay, J. C. & Wu, C.-I. (2000). Hitchhiking under positive Darwinian selection.
     Genetics 155:1405-1413.  (The theta_H estimator.)
-Felsenstein, J. (2004). Inferring Phylogenies. Sinauer. (Ch. 16: probability of
-    a state at an interior node given its descendants; used for the posterior.)
+Felsenstein, J. (1981). Evolutionary trees from DNA sequences: a maximum
+    likelihood approach. Journal of Molecular Evolution 17:368-376.  (The pruning
+    recursion: the likelihood of an interior node's state given its descendants,
+    which is the posterior used below.)
 Yang, Z. (2006). Computational Molecular Evolution. Oxford University Press.
-    (Ch. 4: marginal reconstruction of ancestral states.)
+    (The chapter "Maximum likelihood methods" covers reconstruction of ancestral
+    states.)
 """
 from dataclasses import dataclass
 from typing import List, Optional
@@ -134,6 +137,12 @@ def estimate_population(seqs, mu, method="watterson", major_allele_cutoff=1.0):
 
     mu: substitutions per site per generation.  theta is per site so that
     Ne = theta / (4 * mu) pairs a per-site theta with a per-site mu.
+
+    Both estimators treat the aligned homologs as a sample from one randomly mating
+    diploid population, which is how the original thesis used them; for homologs
+    from different species read Ne and the coalescence time as scale parameters
+    rather than as demography.  Alignment columns containing a gap or ambiguity code
+    are dropped (complete deletion), so n is the same for every column used.
     """
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}")
@@ -207,10 +216,12 @@ def infer_ancestor(seqs, ne, mu, model="hasegawa", kappa=None, rng=None):
     """
     Infers the common ancestor of the aligned sequences ``seqs``.
 
-    Simulates a Kingman coalescent for ``len(seqs)`` sequences with effective
-    size ``ne``: with k lineages the next coalescence happens after an
-    exponential waiting time with rate C(k, 2) / (2 * ne) generations, and the
-    pair that merges is uniform among the C(k, 2) pairs.  Each merge replaces the
+    Simulates a Kingman coalescent (Kingman 1982) for ``len(seqs)`` sequences with
+    effective size ``ne``: with k lineages the next coalescence happens after an
+    exponential waiting time with rate C(k, 2) / (2 * ne) per generation (a
+    diploid population of size ne has 2 * ne gene copies, the convention behind
+    theta = 4 * ne * mu), and the pair that merges is uniform among the C(k, 2)
+    pairs.  Each merge replaces the
     pair by a parent sampled from its posterior (see ``_sample_parent``) under
     ``model`` with per-site rate ``mu``.  Columns that remain gaps in the final
     ancestor are removed.

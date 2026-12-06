@@ -24,7 +24,8 @@ gibbs               Gibbs sampling (Lawrence et al. 1993): repeatedly leave one
                     left-out window with probability proportional to its PWM
                     likelihood
 
-The exact algorithms follow Jones & Pevzner (2004), ch. 4 and 12.
+The exact algorithms follow Jones & Pevzner (2004): the chapter "Exhaustive Search"
+(motif finding, branch and bound) and, for Gibbs sampling, "Randomized Algorithms".
 
 References
 ----------
@@ -225,7 +226,7 @@ class MotifFinder:
         return self._depth_first(prune=False)
 
     def branch_and_bound(self):
-        """The same optimum as ``exhaustive_search`` (Jones & Pevzner 2004, ch. 4)."""
+        """The same optimum as ``exhaustive_search`` (Jones & Pevzner 2004, \"Exhaustive Search\")."""
         return self._depth_first(prune=True)
 
     # ------------------------------------------------------------- greedy

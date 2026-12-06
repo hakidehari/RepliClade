@@ -47,7 +47,7 @@ open(args[args.index("-out") + 1], "w").write(fasta(reversed(recs)).lower())
     # MUSCLE 5.x: muscle -align IN -output OUT
     "muscle5": '''
 if args == ["-version"]:
-    print("muscle 5.3.linux64 []"); sys.exit(0)
+    print("muscle 5.3.linux64 [d9725ac]"); print("Built Nov 10 2024 22:58:59"); sys.exit(0)
 if len(args) != 4 or args[0] != "-align" or args[2] != "-output":
     die("muscle5 stub: unexpected arguments %r" % args)
 recs = pad(read_fasta(args[1]))

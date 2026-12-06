@@ -18,8 +18,14 @@ corrected for multiple substitutions at a site: Jukes-Cantor (1969) or Kimura's
 two-parameter model (1980).  Uncorrected distances underestimate long branches
 because a site that changed twice looks like it changed once.
 
+Trees are Biopython objects (Cock et al. 2009; Talevich et al. 2012); NJ, UPGMA
+and the parsimony search are Biopython's implementations.
+
 References
 ----------
+Cock, P. J. A. et al. (2009). Biopython: freely available Python tools for
+    computational molecular biology and bioinformatics. Bioinformatics
+    25:1422-1423.
 Fitch, W. M. (1971). Toward defining the course of evolution: minimum change for
     a specific tree topology. Systematic Zoology 20:406-416.
 Guindon, S. et al. (2010). Systematic Biology 59:307-321.
@@ -30,6 +36,9 @@ Saitou, N. & Nei, M. (1987). The neighbor-joining method: a new method for
     reconstructing phylogenetic trees. Molecular Biology and Evolution 4:406-425.
 Sokal, R. R. & Michener, C. D. (1958). A statistical method for evaluating
     systematic relationships. University of Kansas Science Bulletin 38:1409-1438.
+Talevich, E. et al. (2012). Bio.Phylo: a unified toolkit for processing,
+    analyzing and visualizing phylogenetic trees in Biopython. BMC Bioinformatics
+    13:209.
 """
 import numpy as np
 from Bio.Phylo.TreeConstruction import (
@@ -46,8 +55,9 @@ from repliclade.util.tools import _as_alignment, phyml_tree
 TREE_METHODS = ("nj", "upgma", "parsimony", "ml")
 DISTANCES = ("identity", "jc69", "k2p")
 
-# Saturated pairs (formula argument <= 0) get this finite distance so the
-# distance-based algorithms can still run.
+# Saturated pairs (formula argument <= 0, i.e. so diverged that the model has no
+# finite distance) get this arbitrary large finite distance so the distance-based
+# algorithms can still run.
 MAX_DISTANCE = 10.0
 
 _PURINES = (0, 2)  # A, G  (codes in ACGT order)
